@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Connexion — Cakes Art Betty{% endblock %}
+{% block content %}
+<section class="auth">
+  <div class="wrap">
+    <div class="auth-card">
+      <span class="eyebrow">Espace client</span>
+      <h2>Se connecter</h2>
+      <form method="post" action="{{ url_for('connexion') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field"><label for="email">E-mail</label><input id="email" name="email" type="email" required autocomplete="email" value="{{ email or '' }}"></div>
+        <div class="field"><label for="password">Mot de passe</label><input id="password" name="password" type="password" required autocomplete="current-password"></div>
+        <button class="btn btn-primary" type="submit">Connexion</button>
+      </form>
+      <p class="muted" style="margin-top:14px">Pas encore de compte ? <a href="{{ url_for('inscription') }}">Créer un compte</a></p>
+    </div>
+  </div>
+</section>
+{% endblock %}
