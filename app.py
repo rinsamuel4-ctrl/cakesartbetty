@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """Cakes Art Betty — petite application Flask (vitrine + espace client).
 
-Sécurité démontrée dans ce fichier :
-- Mots de passe HACHÉS (werkzeug, scrypt) — jamais stockés en clair.
+Base de données : PostgreSQL (RDS) si la variable DATABASE_URL est définie,
+sinon SQLite en local. Le code SQL est écrit avec des '?' et adapté
+automatiquement pour PostgreSQL.
+
+Sécurité démontrée :
+- Mots de passe HACHÉS (werkzeug, scrypt) — jamais en clair.
 - Protection CSRF sur tous les formulaires (jeton par session).
 - Requêtes SQL PARAMÉTRÉES (pas d'injection SQL).
 - Cookies de session HttpOnly + SameSite, Secure activable via HTTPS.
@@ -11,7 +15,6 @@ Sécurité démontrée dans ce fichier :
 """
 import os
 import re
-import sqlite3
 import secrets
 from functools import wraps
 from datetime import datetime
@@ -21,29 +24,50 @@ from flask import (Flask, g, render_template, request, redirect, url_for,
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+PG = DATABASE_URL.startswith("postgres")           # True => PostgreSQL (RDS)
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "cakesartbetty.db"))
+
+if PG:
+    import psycopg2
+    import psycopg2.extras
 
 app = Flask(__name__)
 app.config.update(
-    # En production, DÉFINIR SECRET_KEY via une variable d'environnement.
     SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
-    SESSION_COOKIE_HTTPONLY=True,          # le cookie n'est pas lisible en JS
-    SESSION_COOKIE_SAMESITE="Lax",         # limite le CSRF inter-site
-    # Mettre COOKIE_SECURE=1 une fois le HTTPS activé (cookie envoyé en HTTPS seulement)
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
-    MAX_CONTENT_LENGTH=256 * 1024,         # limite la taille des requêtes
+    MAX_CONTENT_LENGTH=256 * 1024,
 )
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 # ---------------------------------------------------------------- base de données
+def q(sql):
+    """Adapte les placeholders '?' -> '%s' pour PostgreSQL."""
+    return sql.replace("?", "%s") if PG else sql
+
+
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        if PG:
+            g.db = psycopg2.connect(DATABASE_URL,
+                                    cursor_factory=psycopg2.extras.RealDictCursor)
+        else:
+            import sqlite3
+            g.db = sqlite3.connect(DB_PATH)
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
+
+
+def db_exec(sql, params=()):
+    """Exécute une requête et renvoie le curseur (fetchone/fetchall dessus)."""
+    cur = get_db().cursor()
+    cur.execute(q(sql), params)
+    return cur
 
 
 @app.teardown_appcontext
@@ -54,18 +78,17 @@ def close_db(_exc):
 
 
 def init_db():
-    db = sqlite3.connect(DB_PATH)
-    db.executescript(
-        """
+    id_col = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    schema = f"""
         CREATE TABLE IF NOT EXISTS users(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             email TEXT UNIQUE NOT NULL,
             nom TEXT NOT NULL,
             password_hash TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS orders(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             user_id INTEGER REFERENCES users(id),
             nom TEXT NOT NULL,
             email TEXT NOT NULL,
@@ -76,10 +99,19 @@ def init_db():
             message TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
-        """
-    )
-    db.commit()
-    db.close()
+    """
+    if PG:
+        conn = psycopg2.connect(DATABASE_URL)
+        cur = conn.cursor()
+        cur.execute(schema)
+        conn.commit()
+        conn.close()
+    else:
+        import sqlite3
+        conn = sqlite3.connect(DB_PATH)
+        conn.executescript(schema)
+        conn.commit()
+        conn.close()
 
 
 # --------------------------------------------------------------------- sécurité
@@ -100,9 +132,7 @@ def current_user():
     uid = session.get("user_id")
     if uid is None:
         return None
-    return get_db().execute(
-        "SELECT id, email, nom FROM users WHERE id = ?", (uid,)
-    ).fetchone()
+    return db_exec("SELECT id, email, nom FROM users WHERE id = ?", (uid,)).fetchone()
 
 
 @app.context_processor
@@ -151,15 +181,14 @@ def inscription():
         if not nom or not EMAIL_RE.match(email) or len(pwd) < 8:
             flash("Vérifiez vos informations (mot de passe : 8 caractères minimum).", "error")
             return render_template("inscription.html", nom=nom, email=email)
-        db = get_db()
-        if db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
+        if db_exec("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
             flash("Un compte existe déjà avec cet e-mail.", "error")
             return render_template("inscription.html", nom=nom, email=email)
-        db.execute(
+        db_exec(
             "INSERT INTO users(email, nom, password_hash, created_at) VALUES (?,?,?,?)",
             (email, nom, generate_password_hash(pwd), datetime.utcnow().isoformat()),
         )
-        db.commit()
+        get_db().commit()
         flash("Compte créé avec succès. Vous pouvez vous connecter.", "success")
         return redirect(url_for("connexion"))
     return render_template("inscription.html")
@@ -171,14 +200,11 @@ def connexion():
         check_csrf()
         email = request.form.get("email", "").strip().lower()
         pwd = request.form.get("password", "")
-        row = get_db().execute(
-            "SELECT id, password_hash FROM users WHERE email = ?", (email,)
-        ).fetchone()
-        # message volontairement identique (on ne révèle pas si l'e-mail existe)
+        row = db_exec("SELECT id, password_hash FROM users WHERE email = ?", (email,)).fetchone()
         if row is None or not check_password_hash(row["password_hash"], pwd):
             flash("E-mail ou mot de passe incorrect.", "error")
             return render_template("connexion.html", email=email)
-        session.clear()                       # anti fixation de session
+        session.clear()
         session["user_id"] = row["id"]
         session["csrf_token"] = secrets.token_hex(16)
         flash("Connexion réussie.", "success")
@@ -207,14 +233,13 @@ def commande():
         return redirect(url_for("index") + "#commande")
     parts_raw = f.get("parts", "").strip()
     parts = int(parts_raw) if parts_raw.isdigit() else None
-    db = get_db()
-    db.execute(
+    db_exec(
         "INSERT INTO orders(user_id, nom, email, tel, type, date_souhaitee, parts, message, created_at) "
         "VALUES (?,?,?,?,?,?,?,?,?)",
         (session.get("user_id"), nom, email, f.get("tel", "").strip(), type_,
          f.get("date", "").strip(), parts, message, datetime.utcnow().isoformat()),
     )
-    db.commit()
+    get_db().commit()
     flash("Merci " + nom + " ! Votre demande est bien prise en compte, Betty vous recontacte vite.", "success")
     return redirect(url_for("index") + "#commande")
 
@@ -222,8 +247,7 @@ def commande():
 @app.route("/mes-commandes")
 @login_required
 def mes_commandes():
-    # Contrôle d'accès : on ne lit QUE les commandes de l'utilisateur connecté.
-    rows = get_db().execute(
+    rows = db_exec(
         "SELECT type, date_souhaitee, parts, message, created_at "
         "FROM orders WHERE user_id = ? ORDER BY id DESC",
         (session["user_id"],),
@@ -231,9 +255,8 @@ def mes_commandes():
     return render_template("mes_commandes.html", orders=rows)
 
 
-# Initialise la base au démarrage (sous gunicorn comme en direct).
+# Initialise la base au démarrage (SQLite ou PostgreSQL).
 init_db()
 
 if __name__ == "__main__":
-    # Développement local uniquement. En production : gunicorn (voir deploy/).
     app.run(host="127.0.0.1", port=8000, debug=False)
