@@ -13,6 +13,8 @@ Sécurité démontrée :
 - Cookies de session HttpOnly + SameSite, Secure activable via HTTPS.
 - En-têtes de sécurité (CSP, X-Content-Type-Options, X-Frame-Options...).
 - Contrôle d'accès : un client ne voit QUE ses propres commandes.
+- Contrôle d'accès basé sur les rôles (RBAC) : partie admin réservée à Betty.
+- Photos stockées sur S3 (privé, chiffré) et servies par URL présignée temporaire.
 """
 import os
 import re
@@ -69,7 +71,7 @@ def s3_client():
     return boto3.client("s3", region_name=S3_REGION)
 
 
-def upload_photo(file_storage):
+def upload_photo(file_storage, prefix="commandes"):
     """Téléverse une image vers S3 (objet PRIVÉ, chiffré). Renvoie la clé ou None.
 
     - Type contrôlé par liste blanche (jpg/png/webp), jamais le nom fourni par le client.
@@ -84,7 +86,7 @@ def upload_photo(file_storage):
     if ext is None:
         return None  # type non autorisé -> fichier ignoré
     import uuid
-    key = "commandes/" + uuid.uuid4().hex + ext
+    key = prefix + "/" + uuid.uuid4().hex + ext
     s3_client().put_object(
         Bucket=S3_BUCKET,
         Key=key,
@@ -106,6 +108,16 @@ def presign(key):
     )
 
 
+def delete_object(key):
+    """Supprime un objet S3 (quand une création de galerie est retirée par l'admin)."""
+    if not key or not S3_BUCKET:
+        return
+    try:
+        s3_client().delete_object(Bucket=S3_BUCKET, Key=key)
+    except Exception:
+        pass
+
+
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
@@ -116,6 +128,8 @@ app.config.update(
 )
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Compte promu administrateur (Betty). Défini via la variable d'environnement.
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
 
 
 # ---------------------------------------------------------------- base de données
@@ -159,6 +173,7 @@ def init_db():
             email TEXT UNIQUE NOT NULL,
             nom TEXT NOT NULL,
             password_hash TEXT NOT NULL,
+            is_admin INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS orders(
@@ -172,6 +187,16 @@ def init_db():
             parts INTEGER,
             message TEXT NOT NULL,
             photo_key TEXT,
+            status TEXT NOT NULL DEFAULT 'Nouvelle',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS gallery(
+            id {id_col},
+            rubrique TEXT NOT NULL,
+            titre TEXT NOT NULL,
+            description TEXT,
+            photo_key TEXT,
+            instagram_url TEXT,
             created_at TEXT NOT NULL
         );
     """
@@ -179,18 +204,27 @@ def init_db():
         conn = psycopg2.connect(DATABASE_URL)
         cur = conn.cursor()
         cur.execute(schema)
-        # Migration douce si la table orders existait déjà sans photo_key
+        # Migrations douces si les tables existaient déjà sans ces colonnes
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS photo_key TEXT")
+        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Nouvelle'")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin INTEGER NOT NULL DEFAULT 0")
+        if ADMIN_EMAIL:
+            cur.execute("UPDATE users SET is_admin = 1 WHERE email = %s", (ADMIN_EMAIL,))
         conn.commit()
         conn.close()
     else:
         import sqlite3
         conn = sqlite3.connect(DB_PATH)
         conn.executescript(schema)
-        try:
-            conn.execute("ALTER TABLE orders ADD COLUMN photo_key TEXT")
-        except sqlite3.OperationalError:
-            pass  # colonne déjà présente
+        for stmt in ("ALTER TABLE orders ADD COLUMN photo_key TEXT",
+                     "ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'Nouvelle'",
+                     "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"):
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass  # colonne déjà présente
+        if ADMIN_EMAIL:
+            conn.execute("UPDATE users SET is_admin = 1 WHERE email = ?", (ADMIN_EMAIL,))
         conn.commit()
         conn.close()
 
@@ -213,7 +247,7 @@ def current_user():
     uid = session.get("user_id")
     if uid is None:
         return None
-    return db_exec("SELECT id, email, nom FROM users WHERE id = ?", (uid,)).fetchone()
+    return db_exec("SELECT id, email, nom, is_admin FROM users WHERE id = ?", (uid,)).fetchone()
 
 
 @app.context_processor
@@ -247,10 +281,33 @@ def login_required(view):
     return wrapped
 
 
+def admin_required(view):
+    """RBAC : réserve l'accès à l'administratrice (Betty). Un client authentifié
+    mais non-admin reçoit un 403 — séparation stricte des privilèges."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if session.get("user_id") is None:
+            flash("Connectez-vous pour accéder à votre espace.", "info")
+            return redirect(url_for("connexion"))
+        if not session.get("is_admin"):
+            abort(403)
+        return view(*args, **kwargs)
+    return wrapped
+
+
 # ------------------------------------------------------------------------ routes
 @app.route("/")
 def index():
-    return render_template("index.html")
+    rows = db_exec(
+        "SELECT rubrique, titre, description, photo_key, instagram_url "
+        "FROM gallery ORDER BY id DESC"
+    ).fetchall()
+    gallery = []
+    for r in rows:
+        d = dict(r)
+        d["photo_url"] = presign(d.get("photo_key"))   # lien signé temporaire
+        gallery.append(d)
+    return render_template("index.html", gallery=gallery)
 
 
 @app.route("/inscription", methods=["GET", "POST"])
@@ -282,15 +339,22 @@ def connexion():
         check_csrf()
         email = request.form.get("email", "").strip().lower()
         pwd = request.form.get("password", "")
-        row = db_exec("SELECT id, password_hash FROM users WHERE email = ?", (email,)).fetchone()
+        row = db_exec("SELECT id, password_hash, is_admin FROM users WHERE email = ?", (email,)).fetchone()
         if row is None or not check_password_hash(row["password_hash"], pwd):
             flash("E-mail ou mot de passe incorrect.", "error")
             return render_template("connexion.html", email=email)
         session.clear()
         session["user_id"] = row["id"]
         session["csrf_token"] = secrets.token_hex(16)
+        is_admin = bool(row["is_admin"])
+        # Promotion immédiate si c'est le compte admin déclaré (sans attendre un redémarrage)
+        if ADMIN_EMAIL and email == ADMIN_EMAIL and not is_admin:
+            db_exec("UPDATE users SET is_admin = 1 WHERE id = ?", (row["id"],))
+            get_db().commit()
+            is_admin = True
+        session["is_admin"] = is_admin
         flash("Connexion réussie.", "success")
-        return redirect(url_for("mes_commandes"))
+        return redirect(url_for("admin") if is_admin else url_for("mes_commandes"))
     return render_template("connexion.html")
 
 
@@ -341,6 +405,96 @@ def mes_commandes():
         d["photo_url"] = presign(d.get("photo_key"))   # lien temporaire signé
         orders.append(d)
     return render_template("mes_commandes.html", orders=orders)
+
+
+# --------------------------------------------------------------------- admin (RBAC)
+ORDER_STATUSES = ("Nouvelle", "En cours", "Terminée")
+
+
+@app.route("/admin")
+@admin_required
+def admin():
+    rows = db_exec(
+        "SELECT id, nom, email, tel, type, date_souhaitee, parts, message, "
+        "photo_key, status, created_at FROM orders ORDER BY id DESC"
+    ).fetchall()
+    orders = []
+    for r in rows:
+        d = dict(r)
+        d["photo_url"] = presign(d.get("photo_key"))
+        orders.append(d)
+    return render_template("admin.html", orders=orders, statuses=ORDER_STATUSES)
+
+
+@app.route("/admin/commande/<int:oid>/statut", methods=["POST"])
+@admin_required
+def admin_statut(oid):
+    check_csrf()
+    status = request.form.get("status", "").strip()
+    if status not in ORDER_STATUSES:
+        abort(400)
+    db_exec("UPDATE orders SET status = ? WHERE id = ?", (status, oid))
+    get_db().commit()
+    flash("Statut mis à jour.", "success")
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/galerie")
+@admin_required
+def admin_galerie():
+    rows = db_exec(
+        "SELECT id, rubrique, titre, description, photo_key, instagram_url, created_at "
+        "FROM gallery ORDER BY id DESC"
+    ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["photo_url"] = presign(d.get("photo_key"))
+        items.append(d)
+    rubriques = [r["rubrique"] for r in
+                 db_exec("SELECT DISTINCT rubrique FROM gallery ORDER BY rubrique").fetchall()]
+    return render_template("admin_galerie.html", items=items, rubriques=rubriques)
+
+
+@app.route("/admin/galerie/ajouter", methods=["POST"])
+@admin_required
+def admin_galerie_ajouter():
+    check_csrf()
+    f = request.form
+    rubrique = f.get("rubrique", "").strip()
+    titre = f.get("titre", "").strip()
+    description = f.get("description", "").strip()
+    instagram_url = f.get("instagram_url", "").strip()
+    if not rubrique or not titre:
+        flash("Rubrique et titre sont obligatoires.", "error")
+        return redirect(url_for("admin_galerie"))
+    # On n'accepte qu'une URL Instagram (évite les liens javascript:/redirections)
+    if instagram_url and not re.match(r"^https://(www\.)?instagram\.com/", instagram_url):
+        flash("Le lien doit être une URL Instagram.", "error")
+        return redirect(url_for("admin_galerie"))
+    photo_key = upload_photo(request.files.get("photo"), prefix="galerie")
+    db_exec(
+        "INSERT INTO gallery(rubrique, titre, description, photo_key, instagram_url, created_at) "
+        "VALUES (?,?,?,?,?,?)",
+        (rubrique, titre, description or None, photo_key, instagram_url or None,
+         datetime.utcnow().isoformat()),
+    )
+    get_db().commit()
+    flash("Création ajoutée à la galerie.", "success")
+    return redirect(url_for("admin_galerie"))
+
+
+@app.route("/admin/galerie/<int:gid>/supprimer", methods=["POST"])
+@admin_required
+def admin_galerie_supprimer(gid):
+    check_csrf()
+    row = db_exec("SELECT photo_key FROM gallery WHERE id = ?", (gid,)).fetchone()
+    if row:
+        db_exec("DELETE FROM gallery WHERE id = ?", (gid,))
+        get_db().commit()
+        delete_object(row["photo_key"])   # on retire aussi l'objet S3
+    flash("Création supprimée.", "info")
+    return redirect(url_for("admin_galerie"))
 
 
 # Initialise la base au démarrage (SQLite ou PostgreSQL).
