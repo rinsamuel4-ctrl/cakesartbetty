@@ -16,6 +16,9 @@
         <div class="order-main">
           <h3>{{ o['type'] }}</h3>
           <p class="muted">{{ o['message'] }}</p>
+          {% if o['photo_url'] %}
+          <div class="order-photo" style="margin-top:12px"><img src="{{ o['photo_url'] }}" alt="Photo d'inspiration jointe" loading="lazy" style="max-width:220px;width:100%;border-radius:12px;border:1px solid #e7d9c3"></div>
+          {% endif %}
         </div>
         <div class="order-meta">
           {% if o['date_souhaitee'] %}<div><strong>Date</strong> {{ o['date_souhaitee'] }}</div>{% endif %}

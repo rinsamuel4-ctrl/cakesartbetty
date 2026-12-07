@@ -95,7 +95,7 @@
       <p>Remplissez ce formulaire, Betty revient vers vous rapidement.</p>
     </div>
     <div class="panel">
-      <form method="post" action="{{ url_for('commande') }}">
+      <form method="post" action="{{ url_for('commande') }}" enctype="multipart/form-data">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="form-grid">
           <div class="field"><label for="nom">Nom complet *</label><input id="nom" name="nom" type="text" required autocomplete="name"></div>
@@ -115,6 +115,10 @@
           <div class="field"><label for="date">Date souhaitée</label><input id="date" name="date" type="date"></div>
           <div class="field"><label for="parts">Nombre de parts</label><input id="parts" name="parts" type="number" min="1" placeholder="ex. 20"></div>
           <div class="field full"><label for="message">Votre projet *</label><textarea id="message" name="message" required placeholder="Thème, couleurs, saveurs, inspirations…"></textarea></div>
+          <div class="field full"><label for="photo">Photo d'inspiration (optionnel)</label>
+            <input id="photo" name="photo" type="file" accept="image/jpeg,image/png,image/webp">
+            <span class="note">JPG, PNG ou WEBP — 5 Mo max. Stockée de façon sécurisée (chiffrée, privée, accès par lien temporaire).</span>
+          </div>
           <div class="field full">
             <label class="consent"><input type="checkbox" id="rgpd" name="rgpd" required>
               <span>J'accepte que mes informations soient utilisées pour traiter ma demande (conformément au RGPD). Elles ne seront jamais transmises à des tiers.</span>
