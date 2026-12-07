@@ -131,6 +131,63 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Compte promu administrateur (Betty). Défini via la variable d'environnement.
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
 
+# ---------------------------------------------------------------- Amazon Cognito
+# Si USE_COGNITO=1, l'authentification (mot de passe, vérification e-mail, MFA TOTP,
+# mot de passe oublié) est déléguée au service managé Cognito. Sinon : auth « maison ».
+USE_COGNITO = os.environ.get("USE_COGNITO", "0") == "1"
+COGNITO_POOL_ID = os.environ.get("COGNITO_POOL_ID", "").strip()
+COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "").strip()
+
+
+def cognito():
+    import boto3
+    return boto3.client("cognito-idp", region_name=S3_REGION)
+
+
+def _login_session(user_id, is_admin):
+    """Ouvre une session applicative (commune à l'auth maison et Cognito)."""
+    session.clear()
+    session["user_id"] = user_id
+    session["csrf_token"] = secrets.token_hex(16)
+    session["is_admin"] = bool(is_admin)
+
+
+def sync_local_user(sub, email, nom):
+    """Relie un utilisateur Cognito à une ligne locale (lien commandes + rôle).
+    Renvoie (user_id, is_admin)."""
+    email = (email or "").lower()
+    row = db_exec("SELECT id, is_admin FROM users WHERE cognito_sub = ?", (sub,)).fetchone()
+    if row is None:
+        existing = db_exec("SELECT id, is_admin FROM users WHERE email = ?", (email,)).fetchone()
+        if existing:
+            db_exec("UPDATE users SET cognito_sub = ? WHERE id = ?", (sub, existing["id"]))
+            get_db().commit()
+            row = existing
+        else:
+            db_exec(
+                "INSERT INTO users(email, nom, password_hash, cognito_sub, created_at) VALUES (?,?,?,?,?)",
+                (email, nom or email, "", sub, datetime.utcnow().isoformat()),
+            )
+            get_db().commit()
+            row = db_exec("SELECT id, is_admin FROM users WHERE cognito_sub = ?", (sub,)).fetchone()
+    is_admin = bool(row["is_admin"])
+    if ADMIN_EMAIL and email == ADMIN_EMAIL and not is_admin:
+        db_exec("UPDATE users SET is_admin = 1 WHERE id = ?", (row["id"],))
+        get_db().commit()
+        is_admin = True
+    return row["id"], is_admin
+
+
+def _finish_cognito_login(auth_result):
+    """Après authentification Cognito réussie : synchronise l'utilisateur et ouvre la session."""
+    access = auth_result["AccessToken"]
+    u = cognito().get_user(AccessToken=access)
+    attrs = {a["Name"]: a["Value"] for a in u["UserAttributes"]}
+    uid, is_admin = sync_local_user(attrs.get("sub"), attrs.get("email"), attrs.get("name", ""))
+    _login_session(uid, is_admin)
+    session["cognito_access"] = access   # utile pour activer la MFA ensuite
+    return is_admin
+
 
 # ---------------------------------------------------------------- base de données
 def q(sql):
@@ -174,6 +231,7 @@ def init_db():
             nom TEXT NOT NULL,
             password_hash TEXT NOT NULL,
             is_admin INTEGER NOT NULL DEFAULT 0,
+            cognito_sub TEXT,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS orders(
@@ -208,6 +266,7 @@ def init_db():
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS photo_key TEXT")
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Nouvelle'")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin INTEGER NOT NULL DEFAULT 0")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS cognito_sub TEXT")
         if ADMIN_EMAIL:
             cur.execute("UPDATE users SET is_admin = 1 WHERE email = %s", (ADMIN_EMAIL,))
         conn.commit()
@@ -218,7 +277,8 @@ def init_db():
         conn.executescript(schema)
         for stmt in ("ALTER TABLE orders ADD COLUMN photo_key TEXT",
                      "ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'Nouvelle'",
-                     "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"):
+                     "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
+                     "ALTER TABLE users ADD COLUMN cognito_sub TEXT"):
             try:
                 conn.execute(stmt)
             except sqlite3.OperationalError:
@@ -320,6 +380,25 @@ def inscription():
         if not nom or not EMAIL_RE.match(email) or len(pwd) < 8:
             flash("Vérifiez vos informations (mot de passe : 8 caractères minimum).", "error")
             return render_template("inscription.html", nom=nom, email=email)
+        if USE_COGNITO:
+            try:
+                cognito().sign_up(
+                    ClientId=COGNITO_CLIENT_ID, Username=email, Password=pwd,
+                    UserAttributes=[{"Name": "email", "Value": email}, {"Name": "name", "Value": nom}],
+                )
+            except Exception as e:
+                name = type(e).__name__
+                if name == "UsernameExistsException":
+                    flash("Un compte existe déjà avec cet e-mail.", "error")
+                elif name == "InvalidPasswordException":
+                    flash("Mot de passe trop faible : 8 caractères, avec majuscule, minuscule et chiffre.", "error")
+                else:
+                    flash("Inscription impossible pour le moment.", "error")
+                return render_template("inscription.html", nom=nom, email=email)
+            session["pending_email"] = email
+            flash("Un code de vérification vous a été envoyé par e-mail.", "info")
+            return redirect(url_for("confirmer"))
+        # --- auth maison ---
         if db_exec("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
             flash("Un compte existe déjà avec cet e-mail.", "error")
             return render_template("inscription.html", nom=nom, email=email)
@@ -339,23 +418,182 @@ def connexion():
         check_csrf()
         email = request.form.get("email", "").strip().lower()
         pwd = request.form.get("password", "")
+        if USE_COGNITO:
+            try:
+                resp = cognito().admin_initiate_auth(
+                    UserPoolId=COGNITO_POOL_ID, ClientId=COGNITO_CLIENT_ID,
+                    AuthFlow="ADMIN_USER_PASSWORD_AUTH",
+                    AuthParameters={"USERNAME": email, "PASSWORD": pwd},
+                )
+            except Exception as e:
+                if type(e).__name__ == "UserNotConfirmedException":
+                    session["pending_email"] = email
+                    flash("Votre e-mail n'est pas encore vérifié. Entrez le code reçu.", "info")
+                    return redirect(url_for("confirmer"))
+                flash("E-mail ou mot de passe incorrect.", "error")
+                return render_template("connexion.html", email=email)
+            if resp.get("ChallengeName") == "SOFTWARE_TOKEN_MFA":
+                session["mfa_session"] = resp["Session"]
+                session["mfa_email"] = email
+                return redirect(url_for("mfa"))
+            is_admin = _finish_cognito_login(resp["AuthenticationResult"])
+            flash("Connexion réussie.", "success")
+            return redirect(url_for("admin") if is_admin else url_for("mes_commandes"))
+        # --- auth maison ---
         row = db_exec("SELECT id, password_hash, is_admin FROM users WHERE email = ?", (email,)).fetchone()
         if row is None or not check_password_hash(row["password_hash"], pwd):
             flash("E-mail ou mot de passe incorrect.", "error")
             return render_template("connexion.html", email=email)
-        session.clear()
-        session["user_id"] = row["id"]
-        session["csrf_token"] = secrets.token_hex(16)
         is_admin = bool(row["is_admin"])
         # Promotion immédiate si c'est le compte admin déclaré (sans attendre un redémarrage)
         if ADMIN_EMAIL and email == ADMIN_EMAIL and not is_admin:
             db_exec("UPDATE users SET is_admin = 1 WHERE id = ?", (row["id"],))
             get_db().commit()
             is_admin = True
-        session["is_admin"] = is_admin
+        _login_session(row["id"], is_admin)
         flash("Connexion réussie.", "success")
         return redirect(url_for("admin") if is_admin else url_for("mes_commandes"))
     return render_template("connexion.html")
+
+
+@app.route("/confirmer", methods=["GET", "POST"])
+def confirmer():
+    """Saisie du code de vérification e-mail envoyé par Cognito à l'inscription."""
+    if not USE_COGNITO:
+        return redirect(url_for("connexion"))
+    email = session.get("pending_email", "")
+    if request.method == "POST":
+        check_csrf()
+        email = request.form.get("email", email).strip().lower()
+        if request.form.get("resend"):
+            try:
+                cognito().resend_confirmation_code(ClientId=COGNITO_CLIENT_ID, Username=email)
+                flash("Nouveau code envoyé.", "info")
+            except Exception:
+                flash("Impossible de renvoyer le code.", "error")
+            return render_template("confirmer.html", email=email)
+        code = request.form.get("code", "").strip()
+        try:
+            cognito().confirm_sign_up(ClientId=COGNITO_CLIENT_ID, Username=email, ConfirmationCode=code)
+        except Exception:
+            flash("Code invalide ou expiré.", "error")
+            return render_template("confirmer.html", email=email)
+        session.pop("pending_email", None)
+        flash("E-mail vérifié ! Vous pouvez vous connecter.", "success")
+        return redirect(url_for("connexion"))
+    return render_template("confirmer.html", email=email)
+
+
+@app.route("/mfa", methods=["GET", "POST"])
+def mfa():
+    """Défi MFA (TOTP) après la saisie du mot de passe."""
+    if not USE_COGNITO or "mfa_session" not in session:
+        return redirect(url_for("connexion"))
+    if request.method == "POST":
+        check_csrf()
+        code = request.form.get("code", "").strip()
+        try:
+            resp = cognito().admin_respond_to_auth_challenge(
+                UserPoolId=COGNITO_POOL_ID, ClientId=COGNITO_CLIENT_ID,
+                ChallengeName="SOFTWARE_TOKEN_MFA", Session=session["mfa_session"],
+                ChallengeResponses={"USERNAME": session.get("mfa_email", ""),
+                                    "SOFTWARE_TOKEN_MFA_CODE": code},
+            )
+        except Exception:
+            flash("Code MFA invalide.", "error")
+            return render_template("mfa.html")
+        session.pop("mfa_session", None)
+        session.pop("mfa_email", None)
+        is_admin = _finish_cognito_login(resp["AuthenticationResult"])
+        flash("Connexion réussie.", "success")
+        return redirect(url_for("admin") if is_admin else url_for("mes_commandes"))
+    return render_template("mfa.html")
+
+
+@app.route("/mot-de-passe-oublie", methods=["GET", "POST"])
+def mot_de_passe_oublie():
+    if not USE_COGNITO:
+        flash("Contactez l'administratrice pour réinitialiser votre mot de passe.", "info")
+        return redirect(url_for("connexion"))
+    if request.method == "POST":
+        check_csrf()
+        email = request.form.get("email", "").strip().lower()
+        try:
+            cognito().forgot_password(ClientId=COGNITO_CLIENT_ID, Username=email)
+        except Exception:
+            pass  # on ne révèle pas si le compte existe (anti-énumération)
+        session["reset_email"] = email
+        flash("Si un compte existe, un code de réinitialisation a été envoyé par e-mail.", "info")
+        return redirect(url_for("reinitialiser"))
+    return render_template("mot_de_passe_oublie.html")
+
+
+@app.route("/reinitialiser", methods=["GET", "POST"])
+def reinitialiser():
+    if not USE_COGNITO:
+        return redirect(url_for("connexion"))
+    email = session.get("reset_email", "")
+    if request.method == "POST":
+        check_csrf()
+        email = request.form.get("email", email).strip().lower()
+        code = request.form.get("code", "").strip()
+        pwd = request.form.get("password", "")
+        if len(pwd) < 8:
+            flash("Mot de passe : 8 caractères minimum.", "error")
+            return render_template("reinitialiser.html", email=email)
+        try:
+            cognito().confirm_forgot_password(ClientId=COGNITO_CLIENT_ID, Username=email,
+                                              ConfirmationCode=code, Password=pwd)
+        except Exception as e:
+            if type(e).__name__ == "InvalidPasswordException":
+                flash("Mot de passe trop faible (majuscule, minuscule, chiffre).", "error")
+            else:
+                flash("Code invalide ou expiré.", "error")
+            return render_template("reinitialiser.html", email=email)
+        session.pop("reset_email", None)
+        flash("Mot de passe réinitialisé. Vous pouvez vous connecter.", "success")
+        return redirect(url_for("connexion"))
+    return render_template("reinitialiser.html", email=email)
+
+
+@app.route("/securite", methods=["GET"])
+@login_required
+def securite():
+    """Page d'activation de la MFA (TOTP) pour l'utilisateur connecté."""
+    secret = None
+    access = session.get("cognito_access")
+    if USE_COGNITO and access:
+        try:
+            secret = cognito().associate_software_token(AccessToken=access)["SecretCode"]
+        except Exception:
+            secret = None
+    return render_template("securite.html", cognito=USE_COGNITO, secret=secret)
+
+
+@app.route("/securite/mfa", methods=["POST"])
+@login_required
+def securite_mfa():
+    if not USE_COGNITO:
+        abort(404)
+    check_csrf()
+    access = session.get("cognito_access")
+    code = request.form.get("code", "").strip()
+    if not access:
+        flash("Reconnectez-vous pour activer la MFA.", "error")
+        return redirect(url_for("connexion"))
+    try:
+        v = cognito().verify_software_token(AccessToken=access, UserCode=code)
+        if v.get("Status") == "SUCCESS":
+            cognito().set_user_mfa_preference(
+                AccessToken=access,
+                SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True},
+            )
+            flash("MFA activée ! Elle sera demandée à vos prochaines connexions.", "success")
+        else:
+            flash("Code invalide.", "error")
+    except Exception:
+        flash("Code invalide ou expiré.", "error")
+    return redirect(url_for("securite"))
 
 
 @app.route("/deconnexion", methods=["POST"])
