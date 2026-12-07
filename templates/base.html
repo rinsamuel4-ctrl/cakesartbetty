@@ -21,7 +21,12 @@
       <a href="{{ url_for('index') }}#collections">Créations</a>
       <a href="https://www.instagram.com/cakesart_betty/">Instagram</a>
       {% if current_user %}
-        <a href="{{ url_for('mes_commandes') }}">Mon espace</a>
+        {% if current_user['is_admin'] %}
+          <a href="{{ url_for('admin') }}">Commandes</a>
+          <a href="{{ url_for('admin_galerie') }}">Galerie</a>
+        {% else %}
+          <a href="{{ url_for('mes_commandes') }}">Mon espace</a>
+        {% endif %}
         <form method="post" action="{{ url_for('deconnexion') }}" class="inline-form">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button class="btn btn-ghost" type="submit">Déconnexion</button>

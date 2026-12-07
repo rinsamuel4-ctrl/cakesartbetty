@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Commandes — Admin · Cakes Art Betty{% endblock %}
+{% block content %}
+<section class="auth">
+  <div class="wrap">
+    <div class="sec-head" style="text-align:left;margin-bottom:24px">
+      <span class="eyebrow">Espace administration</span>
+      <h2>Toutes les commandes</h2>
+      <p class="muted">{{ orders|length }} demande(s) · accès réservé à l'administratrice.</p>
+    </div>
+
+    {% if orders %}
+    <div class="orders">
+      {% for o in orders %}
+      <article class="order-row">
+        <div class="order-main">
+          <h3>{{ o['type'] }} — <span class="muted">{{ o['nom'] }}</span></h3>
+          <p class="muted">{{ o['message'] }}</p>
+          <p class="note">{{ o['email'] }}{% if o['tel'] %} · {{ o['tel'] }}{% endif %}</p>
+          {% if o['photo_url'] %}
+          <div class="order-photo" style="margin-top:12px"><img src="{{ o['photo_url'] }}" alt="Photo d'inspiration" loading="lazy" style="max-width:220px;width:100%;border-radius:12px;border:1px solid #e7d9c3"></div>
+          {% endif %}
+        </div>
+        <div class="order-meta">
+          {% if o['date_souhaitee'] %}<div><strong>Date</strong> {{ o['date_souhaitee'] }}</div>{% endif %}
+          {% if o['parts'] %}<div><strong>Parts</strong> {{ o['parts'] }}</div>{% endif %}
+          <div class="note">Reçu le {{ o['created_at'][:10] }}</div>
+          <form method="post" action="{{ url_for('admin_statut', oid=o['id']) }}" class="inline-form" style="margin-top:10px;display:block">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label style="display:block;margin-bottom:4px"><strong>Statut</strong></label>
+            <select name="status">
+              {% for s in statuses %}
+              <option value="{{ s }}"{% if s == o['status'] %} selected{% endif %}>{{ s }}</option>
+              {% endfor %}
+            </select>
+            <button class="btn btn-ghost" type="submit" style="margin-top:6px">Mettre à jour</button>
+          </form>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="auth-card" style="text-align:center"><p class="muted">Aucune commande pour le moment.</p></div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

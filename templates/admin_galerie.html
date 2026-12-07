@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Galerie — Admin · Cakes Art Betty{% endblock %}
+{% block content %}
+<section class="order">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="eyebrow">Espace administration</span>
+      <h2>Gérer la galerie</h2>
+      <p>Ajoutez vos créations : elles apparaissent sur la page d'accueil.</p>
+    </div>
+    <div class="panel">
+      <form method="post" action="{{ url_for('admin_galerie_ajouter') }}" enctype="multipart/form-data">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-grid">
+          <div class="field"><label for="rubrique">Rubrique *</label>
+            <input id="rubrique" name="rubrique" type="text" required placeholder="ex. Wedding cakes" list="rubriques" autocomplete="off">
+            <datalist id="rubriques">{% for r in rubriques %}<option value="{{ r }}">{% endfor %}</datalist>
+          </div>
+          <div class="field"><label for="titre">Titre *</label><input id="titre" name="titre" type="text" required placeholder="ex. Pièce montée fleurie"></div>
+          <div class="field full"><label for="description">Description</label><textarea id="description" name="description" placeholder="Quelques mots sur la création…"></textarea></div>
+          <div class="field"><label for="photo">Photo</label><input id="photo" name="photo" type="file" accept="image/jpeg,image/png,image/webp"></div>
+          <div class="field"><label for="instagram_url">Lien Instagram (optionnel)</label><input id="instagram_url" name="instagram_url" type="url" placeholder="https://www.instagram.com/reel/..."></div>
+        </div>
+        <div class="form-actions"><button class="btn btn-primary" type="submit">Ajouter à la galerie</button></div>
+      </form>
+    </div>
+
+    {% if items %}
+    <div class="grid" style="margin-top:28px">
+      {% for item in items %}
+      <article class="card">
+        <div class="thumb" style="{% if not item.photo_url %}background:linear-gradient(145deg,#f6ead5,#efd9b4);{% endif %}min-height:200px;padding:0;overflow:hidden">
+          {% if item.photo_url %}<img src="{{ item.photo_url }}" alt="{{ item.titre }}" loading="lazy" style="width:100%;height:100%;min-height:200px;object-fit:cover;display:block">{% endif %}
+          <span class="tag">{{ item.rubrique }}</span>
+        </div>
+        <div class="body">
+          <h3>{{ item.titre }}</h3>
+          {% if item.description %}<p>{{ item.description }}</p>{% endif %}
+          {% if item.instagram_url %}<p class="note" style="word-break:break-all">{{ item.instagram_url }}</p>{% endif %}
+          <form method="post" action="{{ url_for('admin_galerie_supprimer', gid=item['id']) }}" class="inline-form" style="margin-top:8px">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="btn btn-ghost" type="submit">Supprimer</button>
+          </form>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted" style="text-align:center;margin-top:16px">Aucune création pour l'instant.</p>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}
