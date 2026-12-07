@@ -6,6 +6,7 @@ sinon SQLite en local. Le code SQL est écrit avec des '?' et adapté
 automatiquement pour PostgreSQL.
 
 Sécurité démontrée :
+- Secret de la base lu via AWS Secrets Manager (jamais stocké en clair sur disque).
 - Mots de passe HACHÉS (werkzeug, scrypt) — jamais en clair.
 - Protection CSRF sur tous les formulaires (jeton par session).
 - Requêtes SQL PARAMÉTRÉES (pas d'injection SQL).
@@ -25,6 +26,29 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+
+
+def _resolve_database_url():
+    """Récupère DATABASE_URL depuis AWS Secrets Manager si DB_SECRET_NAME est défini.
+
+    Avantage sécurité : le mot de passe de la base n'est JAMAIS écrit en clair
+    sur le disque de l'instance. L'application le lit au démarrage via le rôle
+    IAM de l'EC2 (principe du moindre privilège, modèle de responsabilité partagée).
+    """
+    secret_name = os.environ.get("DB_SECRET_NAME", "").strip()
+    if not secret_name:
+        return ""
+    import json
+    import boto3
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    client = boto3.client("secretsmanager", region_name=region)
+    resp = client.get_secret_value(SecretId=secret_name)
+    return json.loads(resp["SecretString"]).get("DATABASE_URL", "").strip()
+
+
+if not DATABASE_URL:
+    DATABASE_URL = _resolve_database_url()
+
 PG = DATABASE_URL.startswith("postgres")           # True => PostgreSQL (RDS)
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "cakesartbetty.db"))
 
