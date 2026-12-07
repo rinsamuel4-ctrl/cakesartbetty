@@ -56,13 +56,63 @@ if PG:
     import psycopg2
     import psycopg2.extras
 
+# ------------------------------------------------------------------ stockage S3
+S3_BUCKET = os.environ.get("S3_BUCKET", "").strip()
+S3_REGION = os.environ.get("AWS_REGION", "us-east-1")
+PRESIGN_TTL = 300  # durée de vie d'une URL présignée, en secondes (5 min)
+# Types d'images autorisés -> extension de fichier correspondante (liste blanche)
+ALLOWED_IMG = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+
+
+def s3_client():
+    import boto3
+    return boto3.client("s3", region_name=S3_REGION)
+
+
+def upload_photo(file_storage):
+    """Téléverse une image vers S3 (objet PRIVÉ, chiffré). Renvoie la clé ou None.
+
+    - Type contrôlé par liste blanche (jpg/png/webp), jamais le nom fourni par le client.
+    - Clé aléatoire (uuid) -> pas d'énumération ni d'écrasement possible.
+    - Taille bornée par MAX_CONTENT_LENGTH (Flask renvoie 413 au-delà).
+    - Chiffrement au repos imposé à l'écriture (ServerSideEncryption).
+    """
+    if not S3_BUCKET or file_storage is None or not file_storage.filename:
+        return None
+    mimetype = (file_storage.mimetype or "").lower()
+    ext = ALLOWED_IMG.get(mimetype)
+    if ext is None:
+        return None  # type non autorisé -> fichier ignoré
+    import uuid
+    key = "commandes/" + uuid.uuid4().hex + ext
+    s3_client().put_object(
+        Bucket=S3_BUCKET,
+        Key=key,
+        Body=file_storage.read(),
+        ContentType=mimetype,
+        ServerSideEncryption="AES256",
+    )
+    return key
+
+
+def presign(key):
+    """URL temporaire signée pour lire un objet PRIVÉ — valable PRESIGN_TTL secondes."""
+    if not key or not S3_BUCKET:
+        return None
+    return s3_client().generate_presigned_url(
+        "get_object",
+        Params={"Bucket": S3_BUCKET, "Key": key},
+        ExpiresIn=PRESIGN_TTL,
+    )
+
+
 app = Flask(__name__)
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
-    MAX_CONTENT_LENGTH=256 * 1024,
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024,   # 5 Mo max (photos de commande)
 )
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -121,6 +171,7 @@ def init_db():
             date_souhaitee TEXT,
             parts INTEGER,
             message TEXT NOT NULL,
+            photo_key TEXT,
             created_at TEXT NOT NULL
         );
     """
@@ -128,12 +179,18 @@ def init_db():
         conn = psycopg2.connect(DATABASE_URL)
         cur = conn.cursor()
         cur.execute(schema)
+        # Migration douce si la table orders existait déjà sans photo_key
+        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS photo_key TEXT")
         conn.commit()
         conn.close()
     else:
         import sqlite3
         conn = sqlite3.connect(DB_PATH)
         conn.executescript(schema)
+        try:
+            conn.execute("ALTER TABLE orders ADD COLUMN photo_key TEXT")
+        except sqlite3.OperationalError:
+            pass  # colonne déjà présente
         conn.commit()
         conn.close()
 
@@ -173,7 +230,8 @@ def security_headers(resp):
         "default-src 'self'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
-        "script-src 'self'; img-src 'self' data:; "
+        "script-src 'self'; "
+        "img-src 'self' data: https://*.s3.amazonaws.com https://*.s3.us-east-1.amazonaws.com; "
         "form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
     )
     return resp
@@ -257,11 +315,12 @@ def commande():
         return redirect(url_for("index") + "#commande")
     parts_raw = f.get("parts", "").strip()
     parts = int(parts_raw) if parts_raw.isdigit() else None
+    photo_key = upload_photo(request.files.get("photo"))
     db_exec(
-        "INSERT INTO orders(user_id, nom, email, tel, type, date_souhaitee, parts, message, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO orders(user_id, nom, email, tel, type, date_souhaitee, parts, message, photo_key, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
         (session.get("user_id"), nom, email, f.get("tel", "").strip(), type_,
-         f.get("date", "").strip(), parts, message, datetime.utcnow().isoformat()),
+         f.get("date", "").strip(), parts, message, photo_key, datetime.utcnow().isoformat()),
     )
     get_db().commit()
     flash("Merci " + nom + " ! Votre demande est bien prise en compte, Betty vous recontacte vite.", "success")
@@ -272,11 +331,16 @@ def commande():
 @login_required
 def mes_commandes():
     rows = db_exec(
-        "SELECT type, date_souhaitee, parts, message, created_at "
+        "SELECT type, date_souhaitee, parts, message, photo_key, created_at "
         "FROM orders WHERE user_id = ? ORDER BY id DESC",
         (session["user_id"],),
     ).fetchall()
-    return render_template("mes_commandes.html", orders=rows)
+    orders = []
+    for r in rows:
+        d = dict(r)
+        d["photo_url"] = presign(d.get("photo_key"))   # lien temporaire signé
+        orders.append(d)
+    return render_template("mes_commandes.html", orders=orders)
 
 
 # Initialise la base au démarrage (SQLite ou PostgreSQL).
