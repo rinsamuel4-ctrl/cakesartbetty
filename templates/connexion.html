@@ -12,7 +12,8 @@
         <div class="field"><label for="password">Mot de passe</label><input id="password" name="password" type="password" required autocomplete="current-password"></div>
         <button class="btn btn-primary" type="submit">Connexion</button>
       </form>
-      <p class="muted" style="margin-top:14px">Pas encore de compte ? <a href="{{ url_for('inscription') }}">Créer un compte</a></p>
+      <p class="muted" style="margin-top:12px"><a href="{{ url_for('mot_de_passe_oublie') }}">Mot de passe oublié ?</a></p>
+      <p class="muted" style="margin-top:6px">Pas encore de compte ? <a href="{{ url_for('inscription') }}">Créer un compte</a></p>
     </div>
   </div>
 </section>

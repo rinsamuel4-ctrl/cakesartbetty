@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Sécurité — Cakes Art Betty{% endblock %}
+{% block content %}
+<section class="auth">
+  <div class="wrap">
+    <div class="auth-card">
+      <span class="eyebrow">Sécurité du compte</span>
+      <h2>Double authentification (MFA)</h2>
+      {% if cognito and secret %}
+      <p class="muted">Ajoutez une couche de sécurité avec une application d'authentification (Google Authenticator, Microsoft Authenticator…).</p>
+      <ol class="muted" style="padding-left:18px;line-height:1.8">
+        <li>Ouvrez votre application d'authentification.</li>
+        <li>Ajoutez un compte → « saisir une clé de configuration », puis collez la clé ci-dessous :</li>
+      </ol>
+      <p style="font-family:monospace;font-size:1.05rem;background:#2b2118;color:#f4e7cf;padding:10px 14px;border-radius:10px;word-break:break-all;letter-spacing:1px">{{ secret }}</p>
+      <form method="post" action="{{ url_for('securite_mfa') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field"><label for="code">Code affiché par l'application</label><input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required></div>
+        <button class="btn btn-primary" type="submit">Activer la MFA</button>
+      </form>
+      {% elif cognito %}
+      <p class="muted">Reconnectez-vous pour activer la double authentification.</p>
+      <a class="btn btn-ghost" href="{{ url_for('connexion') }}">Se reconnecter</a>
+      {% else %}
+      <p class="muted">La double authentification n'est pas disponible dans cette configuration.</p>
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endblock %}

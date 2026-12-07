@@ -27,6 +27,7 @@
         {% else %}
           <a href="{{ url_for('mes_commandes') }}">Mon espace</a>
         {% endif %}
+        <a href="{{ url_for('securite') }}">Sécurité</a>
         <form method="post" action="{{ url_for('deconnexion') }}" class="inline-form">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button class="btn btn-ghost" type="submit">Déconnexion</button>

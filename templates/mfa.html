@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Double authentification — Cakes Art Betty{% endblock %}
+{% block content %}
+<section class="auth">
+  <div class="wrap">
+    <div class="auth-card">
+      <span class="eyebrow">Double authentification</span>
+      <h2>Code de votre application</h2>
+      <p class="muted">Entrez le code à 6 chiffres affiché par votre application d'authentification.</p>
+      <form method="post" action="{{ url_for('mfa') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field"><label for="code">Code MFA</label><input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required></div>
+        <button class="btn btn-primary" type="submit">Valider</button>
+      </form>
+    </div>
+  </div>
+</section>
+{% endblock %}
