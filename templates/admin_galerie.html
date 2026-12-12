@@ -29,8 +29,8 @@
     <div class="grid" style="margin-top:28px">
       {% for item in items %}
       <article class="card">
-        <div class="thumb" {% if item.photo_url %}data-full="{{ item.photo_url }}"{% endif %} style="{% if not item.photo_url %}background:linear-gradient(145deg,#f6ead5,#efd9b4);{% endif %}min-height:200px;padding:0;overflow:hidden">
-          {% if item.photo_url %}<img src="{{ item.photo_url }}" alt="{{ item.titre }}" loading="lazy" style="width:100%;height:100%;min-height:200px;object-fit:cover;display:block">{% endif %}
+        <div class="thumb" {% if item.photo_url %}data-full="{{ item.photo_url }}"{% endif %}>
+          {% if item.photo_url %}<img src="{{ item.photo_url }}" alt="{{ item.titre }}" loading="lazy">{% endif %}
           <span class="tag">{{ item.rubrique }}</span>
         </div>
         <div class="body">
