@@ -325,7 +325,7 @@ def security_headers(resp):
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "script-src 'self'; "
-        "img-src 'self' data: https://*.s3.amazonaws.com https://*.s3.us-east-1.amazonaws.com; "
+        "img-src 'self' data: blob: https://*.s3.amazonaws.com https://*.s3.us-east-1.amazonaws.com; "
         "form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
     )
     return resp
@@ -367,7 +367,12 @@ def index():
         d = dict(r)
         d["photo_url"] = presign(d.get("photo_key"))   # lien signé temporaire
         gallery.append(d)
-    return render_template("index.html", gallery=gallery)
+    rubriques = []
+    for g in gallery:
+        if g["rubrique"] not in rubriques:
+            rubriques.append(g["rubrique"])
+    hero_image = next((g["photo_url"] for g in gallery if g.get("photo_url")), None)
+    return render_template("index.html", gallery=gallery, rubriques=rubriques, hero_image=hero_image)
 
 
 @app.route("/inscription", methods=["GET", "POST"])
@@ -633,7 +638,7 @@ def commande():
 @login_required
 def mes_commandes():
     rows = db_exec(
-        "SELECT type, date_souhaitee, parts, message, photo_key, created_at "
+        "SELECT type, date_souhaitee, parts, message, photo_key, status, created_at "
         "FROM orders WHERE user_id = ? ORDER BY id DESC",
         (session["user_id"],),
     ).fetchall()
