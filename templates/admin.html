@@ -10,11 +10,14 @@
     </div>
 
     {% if orders %}
+    <div class="admin-search"><input id="order-search" type="search" placeholder="Rechercher (nom, e-mail, type, message…)"></div>
     <div class="orders">
       {% for o in orders %}
-      <article class="order-row">
+      <article class="order-row" data-order>
         <div class="order-main">
           <h3>{{ o['type'] }} — <span class="muted">{{ o['nom'] }}</span></h3>
+          {% set sclass = {'Nouvelle':'nouvelle','En cours':'encours','Terminée':'terminee'}.get(o['status'],'nouvelle') %}
+          <p style="margin:.3rem 0"><span class="badge badge-{{ sclass }}">{{ o['status'] }}</span></p>
           <p class="muted">{{ o['message'] }}</p>
           <p class="note">{{ o['email'] }}{% if o['tel'] %} · {{ o['tel'] }}{% endif %}</p>
           {% if o['photo_url'] %}

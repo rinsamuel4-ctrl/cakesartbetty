@@ -15,6 +15,8 @@
       <article class="order-row">
         <div class="order-main">
           <h3>{{ o['type'] }}</h3>
+          {% set sclass = {'Nouvelle':'nouvelle','En cours':'encours','Terminée':'terminee'}.get(o['status'],'nouvelle') %}
+          <p style="margin:.3rem 0"><span class="badge badge-{{ sclass }}">{{ o['status'] }}</span></p>
           <p class="muted">{{ o['message'] }}</p>
           {% if o['photo_url'] %}
           <div class="order-photo" style="margin-top:12px"><img src="{{ o['photo_url'] }}" alt="Photo d'inspiration jointe" loading="lazy" style="max-width:220px;width:100%;border-radius:12px;border:1px solid #e7d9c3"></div>
