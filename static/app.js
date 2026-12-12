@@ -1,4 +1,14 @@
 (function () {
+  // ---- Menu mobile (hamburger) ----
+  var navToggle = document.querySelector('.nav-toggle');
+  var navLinks = document.getElementById('nav-links');
+  if (navToggle && navLinks) {
+    navToggle.addEventListener('click', function () {
+      var open = navLinks.classList.toggle('open');
+      navToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+  }
+
   // ---- Aperçu d'une image avant envoi ----
   document.querySelectorAll('input[type=file][data-preview]').forEach(function (input) {
     input.addEventListener('change', function () {
