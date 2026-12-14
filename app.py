@@ -124,12 +124,36 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
-    MAX_CONTENT_LENGTH=5 * 1024 * 1024,   # 5 Mo max (photos de commande)
+    MAX_CONTENT_LENGTH=8 * 1024 * 1024,   # 8 Mo max (photos de commande)
 )
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Compte promu administrateur (Betty). Défini via la variable d'environnement.
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+
+# ---------------------------------------------------------------- e-mails (SES)
+SES_SENDER = os.environ.get("SES_SENDER", "").strip()      # expéditeur vérifié
+ADMIN_NOTIFY = os.environ.get("ADMIN_NOTIFY", "").strip()  # destinataire des alertes (Betty)
+ENABLE_EMAIL = os.environ.get("ENABLE_EMAIL", "0") == "1"
+
+
+def send_email(to, subject, body_text):
+    """Envoie un e-mail via Amazon SES (best-effort : n'interrompt jamais la requête)."""
+    if not (ENABLE_EMAIL and SES_SENDER and to):
+        return
+    try:
+        import boto3
+        boto3.client("ses", region_name=os.environ.get("AWS_REGION", "us-east-1")).send_email(
+            Source=SES_SENDER,
+            Destination={"ToAddresses": [to]},
+            Message={
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Body": {"Text": {"Data": body_text, "Charset": "UTF-8"}},
+            },
+        )
+    except Exception as e:
+        import sys
+        print("SES send failed:", e, file=sys.stderr)
 
 # ---------------------------------------------------------------- Amazon Cognito
 # Si USE_COGNITO=1, l'authentification (mot de passe, vérification e-mail, MFA TOTP,
@@ -630,6 +654,29 @@ def commande():
          f.get("date", "").strip(), parts, message, photo_key, datetime.utcnow().isoformat()),
     )
     get_db().commit()
+
+    # Confirmation au client + alerte à Betty (best-effort)
+    parts_txt = f"\nNombre de parts : {parts}" if parts else ""
+    date_txt = f"\nDate souhaitée : {f.get('date', '').strip()}" if f.get("date", "").strip() else ""
+    send_email(
+        email, "Votre demande de devis — Cakes Art Betty",
+        f"Bonjour {nom},\n\n"
+        f"Nous avons bien reçu votre demande de devis pour : {type_}.{parts_txt}{date_txt}\n\n"
+        f"Votre message :\n{message}\n\n"
+        f"Betty étudie votre projet et vous recontactera très vite avec une proposition.\n\n"
+        f"À très bientôt,\nCakes Art Betty"
+    )
+    if ADMIN_NOTIFY:
+        send_email(
+            ADMIN_NOTIFY, f"Nouvelle demande de devis — {nom}",
+            f"Nouvelle demande de devis.\n\n"
+            f"Client : {nom} <{email}>\n"
+            f"Téléphone : {f.get('tel', '').strip() or '—'}\n"
+            f"Type : {type_}{parts_txt}{date_txt}\n\n"
+            f"Message :\n{message}\n\n"
+            f"Connecte-toi à l'espace admin pour répondre."
+        )
+
     flash("Merci " + nom + " ! Votre demande est bien prise en compte, Betty vous recontacte vite.", "success")
     return redirect(url_for("index") + "#commande")
 
