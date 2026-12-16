@@ -414,7 +414,7 @@ def security_headers(resp):
         "font-src 'self' https://fonts.gstatic.com; "
         "script-src 'self'; "
         "img-src 'self' data: blob: https://*.s3.amazonaws.com https://*.s3.us-east-1.amazonaws.com; "
-        "form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
+        "form-action 'self' https://checkout.stripe.com; frame-ancestors 'none'; base-uri 'self'"
     )
     return resp
 
