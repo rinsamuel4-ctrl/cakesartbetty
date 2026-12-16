@@ -131,29 +131,57 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Compte promu administrateur (Betty). Défini via la variable d'environnement.
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
 
-# ---------------------------------------------------------------- e-mails (SES)
-SES_SENDER = os.environ.get("SES_SENDER", "").strip()      # expéditeur vérifié
+# ----------------------------------------------------------- e-mails (API Brevo)
+# SES est restreint dans l'environnement pédagogique et Gmail refuse les connexions
+# SMTP venant d'une IP EC2. L'envoi passe donc par l'API HTTP de Brevo (port 443,
+# jamais bloqué). La clé d'API est lue depuis Secrets Manager (EMAIL_SECRET_NAME)
+# ou via BREVO_API_KEY. L'expéditeur EMAIL_SENDER doit être un expéditeur vérifié Brevo.
+EMAIL_SENDER = os.environ.get("EMAIL_SENDER", "").strip()
 ADMIN_NOTIFY = os.environ.get("ADMIN_NOTIFY", "").strip()  # destinataire des alertes (Betty)
 ENABLE_EMAIL = os.environ.get("ENABLE_EMAIL", "0") == "1"
 
 
+def _email_api_key():
+    key = os.environ.get("BREVO_API_KEY", "").strip()
+    if key:
+        return key
+    name = os.environ.get("EMAIL_SECRET_NAME", "").strip()
+    if not name:
+        return ""
+    try:
+        import json, boto3
+        resp = boto3.client(
+            "secretsmanager", region_name=os.environ.get("AWS_REGION", "us-east-1")
+        ).get_secret_value(SecretId=name)
+        return json.loads(resp["SecretString"]).get("BREVO_API_KEY", "").strip()
+    except Exception:
+        return ""
+
+
 def send_email(to, subject, body_text):
-    """Envoie un e-mail via Amazon SES (best-effort : n'interrompt jamais la requête)."""
-    if not (ENABLE_EMAIL and SES_SENDER and to):
+    """Envoie un e-mail via l'API Brevo (HTTPS). Best-effort : n'interrompt jamais la requête."""
+    if not (ENABLE_EMAIL and EMAIL_SENDER and to):
+        return
+    key = _email_api_key()
+    if not key:
         return
     try:
-        import boto3
-        boto3.client("ses", region_name=os.environ.get("AWS_REGION", "us-east-1")).send_email(
-            Source=SES_SENDER,
-            Destination={"ToAddresses": [to]},
-            Message={
-                "Subject": {"Data": subject, "Charset": "UTF-8"},
-                "Body": {"Text": {"Data": body_text, "Charset": "UTF-8"}},
-            },
+        import json, urllib.request
+        payload = json.dumps({
+            "sender": {"name": "Cakes Art Betty", "email": EMAIL_SENDER},
+            "to": [{"email": to}],
+            "subject": subject,
+            "textContent": body_text,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email", data=payload,
+            headers={"api-key": key, "content-type": "application/json",
+                     "accept": "application/json"},
         )
+        urllib.request.urlopen(req, timeout=10).read()
     except Exception as e:
         import sys
-        print("SES send failed:", e, file=sys.stderr)
+        print("Email API failed:", e, file=sys.stderr)
 
 # ---------------------------------------------------------------- Amazon Cognito
 # Si USE_COGNITO=1, l'authentification (mot de passe, vérification e-mail, MFA TOTP,
