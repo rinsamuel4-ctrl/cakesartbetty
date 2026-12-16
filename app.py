@@ -183,6 +183,33 @@ def send_email(to, subject, body_text):
         import sys
         print("Email API failed:", e, file=sys.stderr)
 
+
+# ------------------------------------------------------------------ paiement Stripe
+# Clé secrète Stripe (mode test), lue depuis Secrets Manager (STRIPE_SECRET_NAME)
+# ou via STRIPE_SECRET_KEY. Le paiement se fait sur une page hébergée par Stripe :
+# aucune donnée bancaire ne transite par le serveur (conforme PCI-DSS).
+STRIPE_SECRET_NAME = os.environ.get("STRIPE_SECRET_NAME", "").strip()
+
+
+def _stripe_key():
+    key = os.environ.get("STRIPE_SECRET_KEY", "").strip()
+    if key:
+        return key
+    if not STRIPE_SECRET_NAME:
+        return ""
+    try:
+        import json, boto3
+        resp = boto3.client(
+            "secretsmanager", region_name=os.environ.get("AWS_REGION", "us-east-1")
+        ).get_secret_value(SecretId=STRIPE_SECRET_NAME)
+        return json.loads(resp["SecretString"]).get("STRIPE_SECRET_KEY", "").strip()
+    except Exception:
+        return ""
+
+
+def stripe_enabled():
+    return bool(_stripe_key())
+
 # ---------------------------------------------------------------- Amazon Cognito
 # Si USE_COGNITO=1, l'authentification (mot de passe, vérification e-mail, MFA TOTP,
 # mot de passe oublié) est déléguée au service managé Cognito. Sinon : auth « maison ».
@@ -298,6 +325,9 @@ def init_db():
             message TEXT NOT NULL,
             photo_key TEXT,
             status TEXT NOT NULL DEFAULT 'Nouvelle',
+            prix INTEGER,
+            paye INTEGER NOT NULL DEFAULT 0,
+            pay_token TEXT,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS gallery(
@@ -317,6 +347,9 @@ def init_db():
         # Migrations douces si les tables existaient déjà sans ces colonnes
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS photo_key TEXT")
         cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Nouvelle'")
+        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS prix INTEGER")
+        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS paye INTEGER NOT NULL DEFAULT 0")
+        cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS pay_token TEXT")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin INTEGER NOT NULL DEFAULT 0")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS cognito_sub TEXT")
         if ADMIN_EMAIL:
@@ -329,6 +362,9 @@ def init_db():
         conn.executescript(schema)
         for stmt in ("ALTER TABLE orders ADD COLUMN photo_key TEXT",
                      "ALTER TABLE orders ADD COLUMN status TEXT NOT NULL DEFAULT 'Nouvelle'",
+                     "ALTER TABLE orders ADD COLUMN prix INTEGER",
+                     "ALTER TABLE orders ADD COLUMN paye INTEGER NOT NULL DEFAULT 0",
+                     "ALTER TABLE orders ADD COLUMN pay_token TEXT",
                      "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
                      "ALTER TABLE users ADD COLUMN cognito_sub TEXT"):
             try:
@@ -726,7 +762,7 @@ def mes_commandes():
 
 
 # --------------------------------------------------------------------- admin (RBAC)
-ORDER_STATUSES = ("Nouvelle", "En cours", "Terminée")
+ORDER_STATUSES = ("Nouvelle", "En cours", "Devis envoyé", "Payée", "Terminée")
 
 
 @app.route("/admin")
@@ -734,14 +770,15 @@ ORDER_STATUSES = ("Nouvelle", "En cours", "Terminée")
 def admin():
     rows = db_exec(
         "SELECT id, nom, email, tel, type, date_souhaitee, parts, message, "
-        "photo_key, status, created_at FROM orders ORDER BY id DESC"
+        "photo_key, status, prix, paye, created_at FROM orders ORDER BY id DESC"
     ).fetchall()
     orders = []
     for r in rows:
         d = dict(r)
         d["photo_url"] = presign(d.get("photo_key"))
         orders.append(d)
-    return render_template("admin.html", orders=orders, statuses=ORDER_STATUSES)
+    return render_template("admin.html", orders=orders, statuses=ORDER_STATUSES,
+                           stripe_ok=stripe_enabled())
 
 
 @app.route("/admin/commande/<int:oid>/statut", methods=["POST"])
@@ -755,6 +792,115 @@ def admin_statut(oid):
     get_db().commit()
     flash("Statut mis à jour.", "success")
     return redirect(url_for("admin"))
+
+
+@app.route("/admin/commande/<int:oid>/devis", methods=["POST"])
+@admin_required
+def admin_devis(oid):
+    """Betty fixe un prix et envoie le devis au client (avec un lien de paiement)."""
+    check_csrf()
+    prix_raw = request.form.get("prix", "").strip().replace(",", ".").replace("€", "").strip()
+    try:
+        euros = float(prix_raw)
+        if euros <= 0:
+            raise ValueError
+    except ValueError:
+        flash("Prix invalide.", "error")
+        return redirect(url_for("admin"))
+    cents = int(round(euros * 100))
+    row = db_exec(
+        "SELECT nom, email, type, parts, date_souhaitee, pay_token FROM orders WHERE id = ?", (oid,)
+    ).fetchone()
+    if row is None:
+        abort(404)
+    token = row["pay_token"] or secrets.token_urlsafe(16)
+    db_exec("UPDATE orders SET prix = ?, pay_token = ?, status = ?, paye = 0 WHERE id = ?",
+            (cents, token, "Devis envoyé", oid))
+    get_db().commit()
+    link = request.host_url.rstrip("/") + url_for("devis", oid=oid, token=token)
+    parts_txt = f"\nNombre de parts : {row['parts']}" if row["parts"] else ""
+    date_txt = f"\nDate souhaitée : {row['date_souhaitee']}" if row["date_souhaitee"] else ""
+    send_email(
+        row["email"], "Votre devis — Cakes Art Betty",
+        f"Bonjour {row['nom']},\n\n"
+        f"Voici votre devis pour : {row['type']}.{parts_txt}{date_txt}\n"
+        f"Montant : {euros:.2f} €\n\n"
+        f"Pour confirmer et régler en ligne (paiement sécurisé) :\n{link}\n\n"
+        f"À très bientôt,\nCakes Art Betty"
+    )
+    flash(f"Devis à {euros:.2f} € envoyé au client.", "success")
+    return redirect(url_for("admin"))
+
+
+def _order_by_token(oid, token):
+    row = db_exec(
+        "SELECT id, nom, type, parts, date_souhaitee, message, prix, paye, pay_token "
+        "FROM orders WHERE id = ?", (oid,)
+    ).fetchone()
+    if row is None or not row["pay_token"] or not secrets.compare_digest(str(row["pay_token"]), str(token)):
+        abort(404)
+    return row
+
+
+@app.route("/devis/<int:oid>/<token>", methods=["GET", "POST"])
+def devis(oid, token):
+    """Page de devis accessible par lien signé (token). POST -> crée le paiement Stripe."""
+    row = _order_by_token(oid, token)
+    order = dict(row)
+    order["prix_eur"] = (order["prix"] or 0) / 100.0
+    if request.method == "POST":
+        if order["paye"]:
+            return redirect(url_for("devis", oid=oid, token=token))
+        key = _stripe_key()
+        if not key or not order["prix"]:
+            flash("Le paiement n'est pas disponible pour le moment.", "error")
+            return redirect(url_for("devis", oid=oid, token=token))
+        try:
+            import stripe
+            stripe.api_key = key
+            base = request.host_url.rstrip("/")
+            sess = stripe.checkout.Session.create(
+                mode="payment",
+                line_items=[{
+                    "price_data": {
+                        "currency": "eur",
+                        "product_data": {"name": f"Devis {order['type']} — Cakes Art Betty"},
+                        "unit_amount": order["prix"],
+                    },
+                    "quantity": 1,
+                }],
+                success_url=f"{base}{url_for('devis_retour', oid=oid, token=token)}?session_id={{CHECKOUT_SESSION_ID}}",
+                cancel_url=f"{base}{url_for('devis', oid=oid, token=token)}",
+            )
+            return redirect(sess.url, code=303)
+        except Exception as e:
+            import sys
+            print("Stripe error:", e, file=sys.stderr)
+            flash("Erreur lors de la création du paiement.", "error")
+            return redirect(url_for("devis", oid=oid, token=token))
+    return render_template("devis.html", order=order, token=token)
+
+
+@app.route("/devis/<int:oid>/<token>/retour")
+def devis_retour(oid, token):
+    """Retour depuis Stripe : on vérifie que le paiement est bien réglé avant de marquer payé."""
+    row = _order_by_token(oid, token)
+    session_id = request.args.get("session_id", "")
+    key = _stripe_key()
+    paid = bool(row["paye"])
+    if key and session_id and not paid:
+        try:
+            import stripe
+            stripe.api_key = key
+            sess = stripe.checkout.Session.retrieve(session_id)
+            if sess.get("payment_status") == "paid":
+                db_exec("UPDATE orders SET paye = 1, status = ? WHERE id = ?", ("Payée", oid))
+                get_db().commit()
+                paid = True
+        except Exception as e:
+            import sys
+            print("Stripe verify error:", e, file=sys.stderr)
+    return render_template("devis_merci.html", paid=paid)
 
 
 @app.route("/admin/galerie")
