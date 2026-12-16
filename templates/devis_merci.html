@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Merci — Cakes Art Betty{% endblock %}
+{% block content %}
+<section class="auth">
+  <div class="wrap">
+    <div class="auth-card" style="text-align:center">
+      {% if paid %}
+      <span class="eyebrow">Paiement confirmé</span>
+      <h2>Merci ! 🎂</h2>
+      <p class="muted">Votre paiement a bien été reçu. Betty prépare votre commande et vous recontactera.</p>
+      {% else %}
+      <span class="eyebrow">Paiement</span>
+      <h2>Paiement non confirmé</h2>
+      <p class="muted">Le paiement n'a pas pu être confirmé. Si vous avez été débité, contactez Betty — sinon vous pouvez réessayer depuis le lien de votre devis.</p>
+      {% endif %}
+      <p style="margin-top:14px"><a class="btn btn-ghost" href="{{ url_for('index') }}">Retour à l'accueil</a></p>
+    </div>
+  </div>
+</section>
+{% endblock %}

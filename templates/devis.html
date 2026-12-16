@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Votre devis — Cakes Art Betty{% endblock %}
+{% block content %}
+<section class="auth">
+  <div class="wrap">
+    <div class="auth-card">
+      <span class="eyebrow">Votre devis</span>
+      <h2>Bonjour {{ order['nom'] }}</h2>
+      <p class="muted">Voici la proposition de Betty pour votre projet.</p>
+      <div class="order-meta" style="margin:16px 0">
+        <div><strong>Création</strong> {{ order['type'] }}</div>
+        {% if order['parts'] %}<div><strong>Parts</strong> {{ order['parts'] }}</div>{% endif %}
+        {% if order['date_souhaitee'] %}<div><strong>Date souhaitée</strong> {{ order['date_souhaitee'] }}</div>{% endif %}
+      </div>
+      <p style="font-size:1.7rem;font-weight:800;color:var(--ink);margin:.2rem 0">{{ "%.2f"|format(order['prix_eur']) }} €</p>
+      {% if order['paye'] %}
+        <p><span class="badge badge-terminee">Payé ✓</span></p>
+        <p class="muted">Merci, votre paiement a bien été reçu. Betty prépare votre commande.</p>
+      {% else %}
+        <form method="post" action="{{ url_for('devis', oid=order['id'], token=token) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="btn btn-primary" type="submit">Payer {{ "%.2f"|format(order['prix_eur']) }} € en ligne</button>
+        </form>
+        <p class="note" style="margin-top:10px">Paiement sécurisé par Stripe. Aucune donnée bancaire n'est stockée sur ce site.</p>
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endblock %}

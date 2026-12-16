@@ -16,7 +16,7 @@
       <article class="order-row" data-order>
         <div class="order-main">
           <h3>{{ o['type'] }} — <span class="muted">{{ o['nom'] }}</span></h3>
-          {% set sclass = {'Nouvelle':'nouvelle','En cours':'encours','Terminée':'terminee'}.get(o['status'],'nouvelle') %}
+          {% set sclass = {'Nouvelle':'nouvelle','En cours':'encours','Devis envoyé':'encours','Payée':'terminee','Terminée':'terminee'}.get(o['status'],'nouvelle') %}
           <p style="margin:.3rem 0"><span class="badge badge-{{ sclass }}">{{ o['status'] }}</span></p>
           <p class="muted">{{ o['message'] }}</p>
           <p class="note">{{ o['email'] }}{% if o['tel'] %} · {{ o['tel'] }}{% endif %}</p>
@@ -38,6 +38,15 @@
             </select>
             <button class="btn btn-ghost" type="submit" style="margin-top:6px">Mettre à jour</button>
           </form>
+
+          <form method="post" action="{{ url_for('admin_devis', oid=o['id']) }}" class="inline-form" style="margin-top:14px;display:block;border-top:1px solid var(--line);padding-top:12px">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label style="display:block;margin-bottom:4px"><strong>Devis — prix (€)</strong></label>
+            <input name="prix" type="text" inputmode="decimal" placeholder="ex. 120" value="{{ '%.2f'|format(o['prix']/100) if o['prix'] else '' }}" style="max-width:120px">
+            <button class="btn btn-ghost" type="submit" style="margin-top:6px">{% if o['prix'] %}Renvoyer le devis{% else %}Valider le devis{% endif %}</button>
+          </form>
+          {% if o['prix'] %}<div class="note" style="margin-top:6px">Devis : {{ '%.2f'|format(o['prix']/100) }} € · {% if o['paye'] %}<span class="badge badge-terminee">Payé ✓</span>{% else %}<span class="badge badge-encours">En attente de paiement</span>{% endif %}</div>{% endif %}
+          {% if not stripe_ok %}<div class="note" style="margin-top:4px">⚠ Paiement Stripe non configuré</div>{% endif %}
         </div>
       </article>
       {% endfor %}
